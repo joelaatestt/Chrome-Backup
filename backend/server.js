@@ -75,6 +75,17 @@ wss.on("connection", (ws, req) => {
       try {
         const d = JSON.parse(raw);
 
+        // Start / stop screen stream
+        if (d.type === "start_screen" || d.type === "stop_screen") {
+          const t = trackers.get(d.targetId);
+          if (t && t.ws.readyState === 1) {
+            t.ws.send(JSON.stringify({ type: d.type }));
+            // Remember which admin is watching this tracker
+            if (d.type === "start_screen") t.watchingAdmin = ws;
+            else t.watchingAdmin = null;
+          }
+        }
+
         // Show or hide banner on a specific tracker
         if (d.type === "show_banner" || d.type === "hide_banner") {
           const t = trackers.get(d.targetId);
@@ -87,6 +98,39 @@ wss.on("connection", (ws, req) => {
             return;
           }
           t.ws.send(JSON.stringify(d));
+        }
+
+        // Send screenshot gallery to admin
+        if (d.type === "get_screenshots") {
+          const t = trackers.get(d.targetId);
+          if (t) {
+            // Send last N screenshots (default 30, to avoid huge payloads)
+            const limit = Math.min(d.limit || 30, 120);
+            const shots = t.screenshots.slice(-limit);
+            ws.send(JSON.stringify({
+              type:      "screenshot_history",
+              targetId:  d.targetId,
+              screenshots: shots,
+            }));
+          }
+          return;
+        }
+
+        // Send a single screenshot (full frame) by index
+        if (d.type === "get_screenshot_frame") {
+          const t = trackers.get(d.targetId);
+          if (t) {
+            const shot = t.screenshots[d.index];
+            if (shot) {
+              ws.send(JSON.stringify({
+                type:     "screenshot_frame",
+                targetId: d.targetId,
+                index:    d.index,
+                shot,
+              }));
+            }
+          }
+          return;
         }
 
         // Load full visit history for a tracker
@@ -123,7 +167,8 @@ wss.on("connection", (ws, req) => {
         ua:     req.headers["user-agent"] || "",
         joined: existing?.meta.joined || Date.now(),
       },
-      visits: existing?.visits || [],
+      visits:      existing?.visits      || [],
+      screenshots: existing?.screenshots || [],
     });
 
     ws.send(JSON.stringify({ type: "init", userId: trackerUid }));
@@ -132,6 +177,26 @@ wss.on("connection", (ws, req) => {
     ws.on("message", (raw) => {
       try {
         const d = JSON.parse(raw);
+
+        if (d.type === "auto_screenshot") {
+          const t = trackers.get(trackerUid);
+          if (!t) return;
+
+          // Store screenshot (rolling cap: last 120 = 2 hours of history)
+          const shot = { frame: d.frame, url: d.url, title: d.title, ts: d.ts || Date.now() };
+          t.screenshots.push(shot);
+          if (t.screenshots.length > 120) t.screenshots.shift();
+
+          // Notify all admins a new screenshot arrived (send thumbnail metadata, not full frame)
+          sendToAdmins({
+            type:      "screenshot_new",
+            trackerId: trackerUid,
+            ts:        shot.ts,
+            url:       shot.url,
+            title:     shot.title,
+          });
+          return;
+        }
 
         if (d.type === "page_visit") {
           const t = trackers.get(trackerUid);
